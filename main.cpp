@@ -197,6 +197,7 @@ class Solver : public Problem
 
     void prepare_johnson();
     void update_finish_time(const std::vector<int> &parent_ft, int job, std::vector<int> &next_ft) const;
+    void update_finish_time(std::vector<int> &ft, int job) const;
     int lb_bb(const std::vector<int> &ft, std::vector<int> &used, const std::vector<bool> &is_used_vec, int up);
     void bb(const std::vector<int> &ft, std::vector<int> &used, std::vector<bool> &is_used, std::atomic<int> &up);
 
@@ -441,6 +442,13 @@ void Solver::update_finish_time(const std::vector<int> &parent_ft, int job, std:
     }
 }
 
+void Solver::update_finish_time(std::vector<int> &ft, int job) const {
+    ft[0] += times[job].p[0];
+    for (int m = 1; m < M; m++) {
+        ft[m] = std::max(ft[m - 1], ft[m]) + times[job].p[m];
+    }
+}
+
 void Solver::generate_subproblems(int target_depth, const std::vector<int> &ft, std::vector<int> &used, std::vector<bool> &local_is_used, std::vector<std::vector<int>> &subproblems, long long &prep_visited) {
     prep_visited++;
     if ((int)used.size() == target_depth || (int)used.size() == N) {
@@ -551,7 +559,7 @@ void Solver::alg_BRANCH_AND_BOUND_OMP(int split_depth) {
             std::fill(local_finish_time.begin(), local_finish_time.end(), 0);
             for (int job : local_used) {
                 local_is_used[job] = true;
-                update_finish_time(local_finish_time, job, local_finish_time);
+                update_finish_time(local_finish_time, job);
             }
 
             int current_up = Cmax.load(std::memory_order_relaxed);
@@ -592,7 +600,7 @@ void Solver::alg_BRANCH_AND_BOUND_WS(int split_depth) {
         node.ft.assign(M, 0);
         for (int job : node.used) {
             node.is_used[job] = true;
-            update_finish_time(node.ft, job, node.ft);
+            update_finish_time(node.ft, job);
         }
         node.lb = lb_bb(node.ft, node.used, node.is_used, Cmax.load(std::memory_order_relaxed));
         queues[i % num_threads].q.push_back(std::move(node));
@@ -651,7 +659,7 @@ void Solver::alg_BRANCH_AND_BOUND_WS(int split_depth) {
 /*MAIN*******************************************************************************************************/
 
 int main() {
-    std::string file = "dane/tai20_20_0";
+    std::string file = "dane/tai20_10_0";
     Solver solver(file);
 
     auto start = std::chrono::high_resolution_clock::now();
