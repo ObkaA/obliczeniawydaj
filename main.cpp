@@ -41,7 +41,6 @@ struct Elem_of_qneh_graph{
 struct Child_node {
     int job;
     int lb;
-    std::vector<int> ft;
 };
 
 struct BBNode {
@@ -381,7 +380,7 @@ void Solver::bb(const std::vector<int> &ft, std::vector<int> &used, std::vector<
             int lb=lb_bb(next_finish_time, used, is_used, up);
 
             if(lb < Cmax.load(std::memory_order_relaxed)){
-                children.push_back({job, lb, next_finish_time});
+                children.push_back({job, lb});
             }
             used.pop_back();
             is_used[job] = false;
@@ -395,7 +394,8 @@ void Solver::bb(const std::vector<int> &ft, std::vector<int> &used, std::vector<
         if (child.lb < Cmax.load(std::memory_order_relaxed)){
             is_used[child.job] = true;
             used.push_back(child.job);
-            bb(child.ft, used, is_used, up);
+            update_finish_time(ft, child.job,next_finish_time);
+            bb(next_finish_time, used, is_used, up);
             used.pop_back();
             is_used[child.job] = false;
         }
@@ -508,7 +508,7 @@ void Solver::bb_omp(const std::vector<int> &ft, std::vector<int> &used, std::vec
             update_finish_time(ft, job, next_finish_time);
             int lb = lb_bb(next_finish_time, used, local_is_used, current_up);
             if (lb < current_up) {
-                children.push_back({job, lb, next_finish_time});
+                children.push_back({job, lb});
             }
 
             used.pop_back();
@@ -524,7 +524,7 @@ void Solver::bb_omp(const std::vector<int> &ft, std::vector<int> &used, std::vec
         if (child.lb < Cmax.load(std::memory_order_relaxed)) {
             local_is_used[child.job] = true;
             used.push_back(child.job);
-            bb_omp(child.ft, used, local_is_used, local_visited);
+            bb_omp(next_finish_time, used, local_is_used, local_visited);
             used.pop_back();
             local_is_used[child.job] = false;
         }
