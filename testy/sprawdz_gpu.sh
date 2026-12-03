@@ -5,8 +5,9 @@
 bledy=0
 liczba=0
 for plik in testy/r*; do
-    for opcje in "--batch 1" "--batch 64" "--batch 4096" "--batch 50 --lb 2"; do
-        out=$(./bb "$plik" gpu $opcje)
+    for opcje in "gpu --batch 1" "gpu --batch 64" "gpu --batch 4096" "gpu --batch 50 --lb 2" \
+                 "hybrid 2" "hybrid 4 --batch 16 --depth 1" "hybrid 8 --batch 64"; do
+        out=$(./bb "$plik" $opcje)
         rc=$?
         liczba=$((liczba + 1))
         if [ $rc -ne 0 ] || ! echo "$out" | grep -q "zgodne"; then
@@ -15,7 +16,7 @@ for plik in testy/r*; do
         fi
     done
 done
-echo "Przebiegi GPU: $liczba, bledy: $bledy"
+echo "Przebiegi GPU i hybrydy: $liczba, bledy: $bledy"
 
 # przy paczce 1 przeszukiwanie musi byc identyczne jak w wersji sekwencyjnej
 for inst in tai20_5_0 tai20_10_0; do

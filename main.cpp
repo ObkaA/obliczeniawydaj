@@ -11,6 +11,7 @@
 #include <deque>
 #include <thread>
 #include <cstdlib>
+#include <set>
 #include <omp.h>
 #ifdef USE_MPI
 #include <mpi.h>
@@ -31,16 +32,19 @@
  *   mpi        - MPI: koordynator (proces 0) + wykonawcy liczacy paczki podproblemow algorytmem ws
  *                (wymaga kompilacji z /DUSE_MPI i uruchomienia przez mpiexec; 'watki' = watki na wykonawce)
  *   gpu        - CPU prowadzi DFS i liczy LB1, GPU liczy LB2 paczkami (kompilacja nvcc z -DUSE_CUDA i gpu_lb.cu)
+ *   hybrid     - work stealing jak ws, a kazdy watek wysyla swoje paczki LB2 na GPU (punkt 7 sprawozdania)
  *
  * Opcje:
  *   --depth D        glebokosc poczatkowego podzialu drzewa dla omp i ws
  *                    (domyslnie dobierana automatycznie: co najmniej 2000 podproblemow na watek)
  *   --lb 1|2|12      oszacowanie dolne: tylko LB1, tylko LB2, dwuetapowe LB1 -> LB2 (domyslnie 12)
- *   --batch P        gpu: ile dzieci zbierac do jednej paczki dla GPU (domyslnie 4096)
+ *   --batch P        gpu/hybrid: ile dzieci zbierac do jednej paczki dla GPU (domyslnie 4096)
  *   --ub U           startowe UB: szukane sa tylko rozwiazania z Cmax <= U (np. U = znane optimum,
  *                    wtedy algorytm prawie nie szuka, tylko dowodzi optymalnosci)
  *   --csv PLIK       dopisz wiersz z wynikiem do pliku CSV (naglowek dodawany do pustego pliku)
- *   --ub-log PLIK    zapisz kazda poprawe UB (czas, wartosc) do pliku CSV - do wykresu zbieznosci
+ *   --ub-log PLIK    zapisz UB i globalne LB w czasie do pliku CSV - do wykresu zbieznosci
+ *   --gantt PLIK     zapisz harmonogram najlepszego rozwiazania (maszyna, zadanie, start, koniec) - wykres Gantta
+ *   --profile PLIK   zapisz przedzialy pracy watkow / procesow MPI - wykres obciazenia
  *   --verbose        wypisuj kazda poprawe UB na ekran (poza pomiarem czasu nie ma to wplywu na wynik,
  *                    ale samo wypisywanie wydluza obliczenia - do pomiarow nie uzywac)
  *
@@ -84,7 +88,8 @@ struct Child_node {
 };
 
 struct BBNode {
-    std::vector<int> used;   // poczatek permutacji - reszta (czasy, LB) jest liczona po zdjeciu z kolejki
+    std::vector<int> used;   // poczatek permutacji - reszta (czasy) jest liczona po zdjeciu z kolejki
+    int lb = 0;              // oszacowanie (do sledzenia LB w czasie)
 };
 
 struct WorkDeque {
@@ -101,6 +106,11 @@ struct UBRecord {
     double time_ms;
     int value;
     int thread;
+};
+
+struct ProfileRecord {        // przedzial pracy watku / procesu MPI (do wykresu obciazenia)
+    int worker;
+    double start_ms, end_ms;
 };
 
 /*PROBLEM****************************************************************************************************/
@@ -135,6 +145,7 @@ public:
     int get_N() const { return N; }
     int get_M() const { return M; }
     bool check_sequence() const;   // czy sequence to permutacja i czy jej Cmax == zapamietany Cmax
+    bool write_gantt(const std::string &file) const;   // harmonogram najlepszego rozwiazania (CSV)
 };
 
 /**
@@ -215,6 +226,25 @@ bool Problem::check_sequence() const {
     return calculate_Cmax(sequence) == Cmax.load();
 }
 
+/**
+ * Harmonogram dla sekwencji: dla kazdej maszyny i zadania czas rozpoczecia i zakonczenia - do wykresu Gantta.
+ */
+bool Problem::write_gantt(const std::string &file) const {
+    std::ofstream out(file);
+    if (!out) return false;
+    out << "maszyna,zadanie,pozycja,start,koniec\n";
+    std::vector<int> finish(M, 0);
+    for (int pos = 0; pos < (int)sequence.size(); pos++) {
+        int job = sequence[pos];
+        for (int m = 0; m < M; m++) {
+            int start = std::max(finish[m], m > 0 ? finish[m - 1] : 0);
+            finish[m] = start + times[job].p[m];
+            out << m << "," << job << "," << pos << "," << start << "," << finish[m] << "\n";
+        }
+    }
+    return true;
+}
+
 void Problem::print_times() const{
     for(int i=0; i<N; i++){
         for(int j=0; j<M; j++){
@@ -289,6 +319,26 @@ struct Workspace {
     }
 };
 
+#ifdef USE_CUDA
+/**
+ * Bufory paczki jednego watku (po stronie CPU) i jego kontekst GPU.
+ */
+struct GpuBatch {
+    std::vector<int> ft, tmin, lb1, out;
+    std::vector<unsigned long long> mask;
+    GpuCtx *ctx = nullptr;
+    long long calls = 0, nodes = 0;    // statystyki: wywolania GPU, wezly z LB2 na GPU
+
+    void init(int cap, int M) {
+        ft.resize((size_t)cap * M); tmin.resize((size_t)cap * M);
+        lb1.resize(cap); out.resize(cap); mask.resize(cap);
+        ctx = gpu_ctx_create(cap);
+    }
+    void release() { gpu_ctx_free(ctx); ctx = nullptr; }
+};
+
+#endif
+
 /**
  * Klasa zawierajaca algorytmy optymalizacji
  */
@@ -329,6 +379,18 @@ class Solver : public Problem
 
     long long visited_nodes = 0;
     long long steals = 0;
+    // dane do wykresow
+    bool track_lb = false;         // sledzenie globalnego LB w czasie (wlaczane opcja --ub-log)
+    std::multiset<int> live_lbs;   // LB pracy jeszcze nieskonczonej (w kolejkach i w trakcie)
+    std::vector<UBRecord> lb_log;
+    int root_lb = 0;
+    std::vector<ProfileRecord> profile;
+    void lb_track_add(int lb);
+    void lb_track_add_all(const std::vector<int> &lbs);
+    void lb_track_remove(int lb);
+    void lb_track_log();
+    void profile_add(int worker, double start_ms, double end_ms);
+
     long long gpu_batches = 0;     // gpu: liczba wywolan GPU
     long long gpu_nodes = 0;       // gpu: wezly, dla ktorych GPU liczylo LB2
     std::string gpu_device;
@@ -360,7 +422,15 @@ class Solver : public Problem
                               std::vector<std::vector<int>> &subproblems, long long &prep_visited);
     void split_tree(int split_depth, std::vector<std::vector<int>> &subproblems, long long &prep_visited,
                     long long target = 0);
-    long long run_ws(std::vector<std::vector<int>> &subproblems);
+    long long run_ws(std::vector<std::vector<int>> &subproblems, int gpu_batch = 0);
+#ifdef USE_CUDA
+    bool gpu_start();
+    long long gpu_dfs(std::vector<int> &stack, int batch, Workspace &w, GpuBatch &g,
+                      std::vector<int> *pulled_lbs = nullptr);
+    bool pull_item(std::vector<int> &stack, Workspace &w, std::vector<int> &pulled_lbs);
+    void donate_stack(std::vector<int> &stack, Workspace &w);
+    void push_record(std::vector<int> &stack, const Workspace &w, int depth, int lb) const;
+#endif
     void comm_poll();   // MPI: wymiana UB z koordynatorem (wywolywane tylko przez watek 0 wykonawcy)
 
 public:
@@ -377,6 +447,10 @@ public:
     void alg_BRANCH_AND_BOUND_WS(int split_depth = -1);
     void alg_BRANCH_AND_BOUND_MPI(int split_depth = -1);
     void alg_BRANCH_AND_BOUND_GPU(int batch = 4096);
+    void alg_BRANCH_AND_BOUND_HYBRID(int split_depth = -1, int batch = 4096);
+    void set_track_lb(bool t) { track_lb = t; }
+    const std::vector<UBRecord>& get_lb_log() const { return lb_log; }
+    const std::vector<ProfileRecord>& get_profile() const { return profile; }
 
     long long get_visited() const { return visited_nodes; }
     long long get_steals() const { return steals; }
@@ -410,6 +484,49 @@ void Solver::try_update_UB(int value, const std::vector<int> &seq) {
             if (verbose) std::cout << "Nowe UB: " << value << "  (" << r.time_ms << " ms)\n";
         }
     }
+}
+
+/*DANE DO WYKRESOW*****************************************************************************************/
+
+/*
+ * Globalne LB w czasie: kazda praca (podproblem, oddany wezel, paczka MPI) ma swoje oszacowanie, ktore
+ * ogranicza z dolu wszystkie rozwiazania w jej poddrzewie. Dopoki praca jest w kolejce albo w trakcie,
+ * jej LB jest w zbiorze live_lbs. Najlepsze mozliwe rozwiazanie nie moze byc lepsze niz
+ * min(LB pracy jeszcze nieskonczonej, UB) - to jest globalne LB; gdy cala praca sie skonczy, LB = UB.
+ */
+void Solver::lb_track_log() {   // wolane w sekcji krytycznej lb_track
+    int cur = live_lbs.empty() ? Cmax.load() : std::min(*live_lbs.begin(), Cmax.load());
+    if (lb_log.empty() || lb_log.back().value != cur) lb_log.push_back({elapsed_ms(), cur, omp_get_thread_num()});
+}
+
+void Solver::lb_track_add(int lb) {
+    #pragma omp critical(lb_track)
+    {
+        live_lbs.insert(lb);
+        lb_track_log();
+    }
+}
+
+void Solver::lb_track_add_all(const std::vector<int> &lbs) {   // podzial na starcie - jeden punkt wykresu
+    #pragma omp critical(lb_track)
+    {
+        live_lbs.insert(lbs.begin(), lbs.end());
+        lb_track_log();
+    }
+}
+
+void Solver::lb_track_remove(int lb) {
+    #pragma omp critical(lb_track)
+    {
+        auto it = live_lbs.find(lb);
+        if (it != live_lbs.end()) live_lbs.erase(it);
+        lb_track_log();
+    }
+}
+
+void Solver::profile_add(int worker, double start_ms, double end_ms) {
+    #pragma omp critical(profile)
+    profile.push_back({worker, start_ms, end_ms});
 }
 
 /*PRZYGOTOWANIE DANYCH**************************************************************************************/
@@ -552,6 +669,13 @@ void Solver::prepare() {
     visited_nodes = 0;
     steals = 0;
     subproblem_count = 0;
+
+    // LB korzenia - pierwszy punkt wykresu zbieznosci LB
+    Workspace w;
+    w.init(N, M);
+    root_lb = std::min(lb_node(w, 0), Cmax.load());
+    lb_log.clear();
+    lb_log.push_back({elapsed_ms(), root_lb, 0});
 }
 
 /**
@@ -842,11 +966,25 @@ void Solver::alg_BRANCH_AND_BOUND_OMP(int split_depth) {
     split_tree(split_depth, subproblems, total_visited);
     subproblem_count = (long long)subproblems.size();
 
+    // LB kazdego podproblemu (tylko do wykresu zbieznosci LB)
+    std::vector<int> sub_lb(subproblems.size(), 0);
+    if (track_lb) {
+        Workspace w;
+        w.init(N, M);
+        for (size_t i = 0; i < subproblems.size(); i++) {
+            load_node(w, subproblems[i]);
+            sub_lb[i] = lb_node(w, (int)subproblems[i].size());
+        }
+        lb_track_add_all(sub_lb);
+    }
+
     #pragma omp parallel reduction(+:total_visited)
     {
         Workspace w;
         w.init(N, M);
         long long local_visited = 0;
+        const int tid = omp_get_thread_num();
+        double t_begin = elapsed_ms();
 
         #pragma omp for schedule(dynamic, 1)
         for (int i = 0; i < (int)subproblems.size(); i++) {
@@ -855,7 +993,9 @@ void Solver::alg_BRANCH_AND_BOUND_OMP(int split_depth) {
             if (lb_node(w, depth) < Cmax.load()) {
                 bb(depth, w, local_visited);
             }
+            if (track_lb) lb_track_remove(sub_lb[i]);
         }
+        profile_add(tid, t_begin, elapsed_ms());   // omp: watek pracuje od startu do konca swojej czesci
 
         total_visited += local_visited;
     }
@@ -893,9 +1033,11 @@ void Solver::donate_work(Workspace &w, int depth) {
             BBNode node;
             node.used.assign(w.used.begin(), w.used.begin() + d);
             node.used.push_back(ch[i].job);
+            node.lb = ch[i].lb;
             my.q.push_back(std::move(node));
         }
         omp_unset_lock(&my.lock);
+        if (track_lb) for (int i = (int)ch.size() - 1; i >= first; i--) lb_track_add(ch[i].lb);
         ch.resize(first);                   // te dzieci nie beda juz przetwarzane tutaj
         return;
     }
@@ -924,7 +1066,8 @@ void Solver::alg_BRANCH_AND_BOUND_WS(int split_depth) {
  * Przeszukanie listy podproblemow work stealingiem na wszystkich watkach. Zwraca liczbe odwiedzonych wezlow.
  * Uzywane przez ws (cale drzewo) i przez wykonawce MPI (kolejne paczki od koordynatora).
  */
-long long Solver::run_ws(std::vector<std::vector<int>> &subproblems) {
+long long Solver::run_ws(std::vector<std::vector<int>> &subproblems, int gpu_batch) {
+    (void)gpu_batch;   // bez CUDA nieuzywane
     long long total_visited = 0;
     int num_threads = omp_get_max_threads();
     std::vector<WorkDeque> queues(num_threads);
@@ -934,11 +1077,20 @@ long long Solver::run_ws(std::vector<std::vector<int>> &subproblems) {
     pending = (long long)subproblems.size();   // praca w kolejkach + praca w trakcie przetwarzania
 
     // podproblemy po kolei do watkow; w kazdej kolejce od konca, zeby watek zaczynal od najlepszego
+    Workspace wl;
+    std::vector<int> start_lbs;
+    if (track_lb) wl.init(N, M);
     for (int i = (int)subproblems.size() - 1; i >= 0; i--) {
         BBNode node;
+        if (track_lb) {   // LB podproblemu tylko do wykresu zbieznosci LB
+            load_node(wl, subproblems[i]);
+            node.lb = lb_node(wl, (int)subproblems[i].size());
+            start_lbs.push_back(node.lb);
+        }
         node.used = std::move(subproblems[i]);
         queues[i % num_threads].q.push_back(std::move(node));
     }
+    if (track_lb) lb_track_add_all(start_lbs);
 
     #pragma omp parallel num_threads(num_threads) reduction(+:total_visited)
     {
@@ -949,6 +1101,12 @@ long long Solver::run_ws(std::vector<std::vector<int>> &subproblems) {
         w.init(N, M);
         w.tid = tid;
         w.share = (num_threads > 1);
+#ifdef USE_CUDA
+        GpuBatch g;                                 // hybryda: wlasne bufory i kolejka CUDA watku
+        std::vector<int> stack;
+        std::vector<int> pulled;                    // prace dobrane z kolejki do paczki
+        if (gpu_batch > 0) g.init(gpu_batch + N, M);
+#endif
 
         while (true) {
             BBNode node;
@@ -986,15 +1144,40 @@ long long Solver::run_ws(std::vector<std::vector<int>> &subproblems) {
             }
             if (idle) { idle = false; idle_threads--; }
 
-            // 3. Przeszukanie poddrzewa
+            // 3. Przeszukanie poddrzewa: rekurencyjny DFS (ws) albo DFS z paczkami na GPU (hybryda)
+            const double t_begin = elapsed_ms();
             load_node(w, node.used);
             int depth = (int)node.used.size();
-            if (lb_node(w, depth) < Cmax.load()) {
+            int lb = lb_node(w, depth);
+            if (lb < Cmax.load()) {
                 w.base_depth = depth;
+#ifdef USE_CUDA
+                if (gpu_batch > 0) {
+                    stack.clear();
+                    push_record(stack, w, depth, lb);
+                    pulled.clear();
+                    local_visited += gpu_dfs(stack, gpu_batch, w, g, &pulled);
+                } else
+#endif
                 bb(depth, w, local_visited);
             }
+            if (track_lb) lb_track_remove(node.lb);
+            profile_add(tid, t_begin, elapsed_ms());
             pending--;   // ta praca skonczona (oddane z niej czesci maja wlasne wpisy w pending)
+#ifdef USE_CUDA
+            // hybryda: prace dobrane z kolejki do tej samej paczki tez sa juz skonczone
+            if (track_lb) for (int plb : pulled) lb_track_remove(plb);
+            pending -= (long long)pulled.size();
+            pulled.clear();
+#endif
         }
+#ifdef USE_CUDA
+        if (gpu_batch > 0) {
+            #pragma omp critical(gpu_stats)
+            { gpu_batches += g.calls; gpu_nodes += g.nodes; }
+            g.release();
+        }
+#endif
         total_visited += local_visited;
     }
 
@@ -1078,6 +1261,20 @@ void Solver::mpi_coordinator(int split_depth, int nprocs) {
     const int chunk = std::max(1, (int)(subproblems.size() / (10 * (size_t)workers)));
     size_t next = 0;
 
+    // do wykresow: LB podproblemow i paczka, ktora liczy kazdy wykonawca (od kiedy, ktore podproblemy)
+    std::vector<int> sub_lb(subproblems.size(), 0);
+    if (track_lb) {
+        Workspace w;
+        w.init(N, M);
+        for (size_t i = 0; i < subproblems.size(); i++) {
+            load_node(w, subproblems[i]);
+            sub_lb[i] = lb_node(w, (int)subproblems[i].size());
+        }
+        lb_track_add_all(sub_lb);
+    }
+    std::vector<size_t> pkg_first(nprocs, 0), pkg_last(nprocs, 0);
+    std::vector<double> pkg_start(nprocs, 0.0);
+
     std::vector<bool> stopped(nprocs, false);
     int results = 0;                      // ilu wykonawcow odeslalo juz statystyki (= zakonczylo prace)
     long long total_visited = prep_visited;
@@ -1107,7 +1304,14 @@ void Solver::mpi_coordinator(int split_depth, int nprocs) {
         } else if (st.MPI_TAG == TAG_REQUEST) {
             int dummy = 0;
             MPI_Recv(&dummy, 1, MPI_INT, src, TAG_REQUEST, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            if (pkg_last[src] > pkg_first[src]) {   // poprzednia paczka tego wykonawcy skonczona
+                profile_add(src, pkg_start[src], elapsed_ms());
+                if (track_lb) for (size_t i = pkg_first[src]; i < pkg_last[src]; i++) lb_track_remove(sub_lb[i]);
+                pkg_first[src] = pkg_last[src] = 0;
+            }
             if (next < subproblems.size()) {
+                pkg_first[src] = next;
+                pkg_start[src] = elapsed_ms();
                 // paczka: [dlugosc1, zadania1..., dlugosc2, zadania2..., ...]
                 std::vector<int> msg;
                 size_t end = std::min(subproblems.size(), next + (size_t)chunk);
@@ -1116,6 +1320,7 @@ void Solver::mpi_coordinator(int split_depth, int nprocs) {
                     msg.insert(msg.end(), subproblems[next].begin(), subproblems[next].end());
                 }
                 MPI_Send(msg.data(), (int)msg.size(), MPI_INT, src, TAG_WORK, MPI_COMM_WORLD);
+                pkg_last[src] = next;
             } else {
                 int dummy2 = 0;
                 MPI_Send(&dummy2, 1, MPI_INT, src, TAG_STOP, MPI_COMM_WORLD);
@@ -1215,40 +1420,82 @@ void Solver::alg_BRANCH_AND_BOUND_MPI(int) {}
  * zdjetego rodzica - przeszukiwanie pozostaje w glab.
  * Dla batch = 1 kolejnosc jest dokladnie taka sama jak w wersji sekwencyjnej (te same wezly);
  * wieksza paczka lepiej wykorzystuje GPU, ale rozwija naraz kilka sasiednich galezi.
+ *
+ * Punkt 7 (hybryda): ta sama procedura dziala w kazdym watku work stealingu - watek ma wlasne bufory
+ * i wlasna kolejke CUDA, wiec watki przygotowuja i wysylaja paczki niezaleznie od siebie.
  */
 
 #ifdef USE_CUDA
 
-void Solver::alg_BRANCH_AND_BOUND_GPU(int batch) {
-    prepare();
-    if (N > 64) {
-        std::cerr << "Wersja GPU obsluguje co najwyzej 64 zadania (maska bitowa)\n";
-        return;
-    }
-    if (batch < 1) batch = 1;
-    const int cap = batch + N;   // rodzic dokladany do paczki moze miec do N dzieci
-    if (!gpu_init(N, M, K, pair_m1.data(), pair_m2.data(), JO.data(), JA.data(), JB.data(), JL.data(), cap)) {
-        std::cerr << "Nie znaleziono karty CUDA\n";
-        return;
-    }
-    gpu_device = gpu_name();
-
-    // stos wezlow w jednej tablicy - rekord: [glebokosc, lb, used[0..N-1], ft[0..M-1]]
+/**
+ * Hybryda: gdy jakis watek jest bezczynny, a kolejka tego watku pusta, oddajemy wezly z DNA stosu -
+ * to najplytsze wezly (najwieksze poddrzewa), jak w donate_work dla wersji ws. Na stosie zostaje
+ * co najmniej jeden wezel, zeby watek mial co robic dalej.
+ */
+void Solver::donate_stack(std::vector<int> &stack, Workspace &w) {
     const int R = 2 + N + M;
-    std::vector<int> stack;
-    stack.reserve((size_t)R * cap * 4);
-    {
-        std::vector<int> root(R, 0);
-        stack.insert(stack.end(), root.begin(), root.end());
+    const int nrec = (int)(stack.size() / R);
+    if (nrec < 2) return;
+
+    WorkDeque &my = (*ws_queues)[w.tid];
+    omp_set_lock(&my.lock);
+    bool empty = my.q.empty();
+    omp_unset_lock(&my.lock);
+    if (!empty) return;
+
+    // wezly z najmniejsza glebokoscia leza na dnie stosu, jeden za drugim
+    const int d0 = stack[0];
+    int k = 0;
+    while (k < nrec && stack[(size_t)k * R] == d0) k++;
+    if (k == nrec) k = nrec - 1;      // zostawiamy najlepszy (lezacy najwyzej)
+
+    pending += k;                     // PRZED wlozeniem do kolejki
+    omp_set_lock(&my.lock);
+    for (int i = 0; i < k; i++) {     // od dna = od najgorszego; wlasciciel bierze z konca (najlepszy)
+        const int *rec = &stack[(size_t)i * R];
+        BBNode node;
+        node.used.assign(rec + 2, rec + 2 + rec[0]);
+        node.lb = rec[1];
+        my.q.push_back(std::move(node));
     }
+    omp_unset_lock(&my.lock);
+    if (track_lb) for (int i = 0; i < k; i++) lb_track_add(stack[(size_t)i * R + 1]);
+    stack.erase(stack.begin(), stack.begin() + (size_t)k * R);
+}
 
-    Workspace w;
-    w.init(N, M);
+/**
+ * Hybryda: dobranie kolejnej pracy z WLASNEJ kolejki watku na stos, gdy stos sie oproznil, a paczka dla GPU
+ * nie jest jeszcze pelna - dzieki temu paczki sa duze, nawet gdy pojedyncze podproblemy sa male.
+ * pulled_lbs - LB dobranych prac (do rozliczenia po oproznieniu stosu). Zwraca false, gdy kolejka jest pusta.
+ */
+bool Solver::pull_item(std::vector<int> &stack, Workspace &w, std::vector<int> &pulled_lbs) {
+    WorkDeque &my = (*ws_queues)[w.tid];
+    BBNode node;
+    omp_set_lock(&my.lock);
+    bool got = !my.q.empty();
+    if (got) {
+        node = std::move(my.q.back());
+        my.q.pop_back();
+    }
+    omp_unset_lock(&my.lock);
+    if (!got) return false;
 
-    // paczka dla GPU (uklad: wezel po wezle)
-    std::vector<int> b_ft((size_t)cap * M), b_tmin((size_t)cap * M), b_lb1(cap), b_out(cap);
-    std::vector<unsigned long long> b_mask(cap);
+    pulled_lbs.push_back(node.lb);
+    load_node(w, node.used);
+    const int depth = (int)node.used.size();
+    const int lb = lb_node(w, depth);
+    if (lb < Cmax.load()) push_record(stack, w, depth, lb);
+    return true;
+}
 
+/**
+ * Przeszukanie stosu (rekord: [glebokosc, lb, used[0..N-1], ft[0..M-1]]) az do jego oproznienia,
+ * z LB2 liczonym paczkami na GPU. Zwraca liczbe odwiedzonych wezlow.
+ * pulled_lbs != nullptr (hybryda): gdy stos sie oprozni, dobierana jest praca z wlasnej kolejki watku.
+ */
+long long Solver::gpu_dfs(std::vector<int> &stack, int batch, Workspace &w, GpuBatch &g,
+                          std::vector<int> *pulled_lbs) {
+    const int R = 2 + N + M;
     struct Child { int parent; int job; int lb; int gpu; };   // gpu: pozycja w paczce, -1 = LB juz gotowe
     std::vector<Child> children;
     std::vector<int> parents;     // rozwijane rodzice (rekordy jak na stosie)
@@ -1258,12 +1505,19 @@ void Solver::alg_BRANCH_AND_BOUND_GPU(int batch) {
     long long visited = 0;
 
     while (!stack.empty()) {
+        if (w.share && idle_threads.load() > 0) donate_stack(stack, w);   // hybryda: ktos czeka na prace
+        if (stack.empty()) break;
+
         // 1. Zbieranie paczki: rozwijamy wezly ze szczytu stosu, LB1 na CPU
         children.clear();
         parents.clear();
         int nb = 0;
         int kept = 0;
-        while (!stack.empty() && kept < batch) {
+        while (kept < batch) {
+            if (stack.empty()) {   // hybryda: dobieramy kolejna prace, zeby paczka byla pelna
+                if (pulled_lbs && pull_item(stack, w, *pulled_lbs)) continue;
+                break;
+            }
             std::copy(stack.end() - R, stack.end(), rec.begin());
             stack.resize(stack.size() - R);
             const int depth = rec[0];
@@ -1301,10 +1555,10 @@ void Solver::alg_BRANCH_AND_BOUND_GPU(int batch) {
                 if (remaining == 0 || lb_mode == 1) {      // lisc albo tryb bez LB2 - LB gotowe
                     children.push_back({pidx, job, lb, -1});
                 } else {                                   // LB2 policzy GPU
-                    std::copy(w.tmp_ft.begin(), w.tmp_ft.end(), b_ft.begin() + (size_t)nb * M);
-                    std::copy(w.tmin.begin(), w.tmin.end(), b_tmin.begin() + (size_t)nb * M);
-                    b_mask[nb] = pmask & ~(1ULL << job);
-                    b_lb1[nb] = lb;
+                    std::copy(w.tmp_ft.begin(), w.tmp_ft.end(), g.ft.begin() + (size_t)nb * M);
+                    std::copy(w.tmin.begin(), w.tmin.end(), g.tmin.begin() + (size_t)nb * M);
+                    g.mask[nb] = pmask & ~(1ULL << job);
+                    g.lb1[nb] = lb;
                     children.push_back({pidx, job, lb, nb});
                     nb++;
                 }
@@ -1314,10 +1568,10 @@ void Solver::alg_BRANCH_AND_BOUND_GPU(int batch) {
 
         // 2. LB2 dla calej paczki na GPU
         if (nb > 0) {
-            gpu_lb2(nb, b_ft.data(), b_tmin.data(), b_mask.data(), b_lb1.data(), Cmax.load(), b_out.data());
-            gpu_batches++;
-            gpu_nodes += nb;
-            for (auto &c : children) if (c.gpu >= 0) c.lb = b_out[c.gpu];
+            gpu_lb2(g.ctx, nb, g.ft.data(), g.tmin.data(), g.mask.data(), g.lb1.data(), Cmax.load(), g.out.data());
+            g.calls++;
+            g.nodes += nb;
+            for (auto &c : children) if (c.gpu >= 0) c.lb = g.out[c.gpu];
         }
 
         // 3. Dzieci na stos: rodzice od ostatniego do pierwszego, zeby dzieci pierwszego byly na wierzchu;
@@ -1350,14 +1604,75 @@ void Solver::alg_BRANCH_AND_BOUND_GPU(int batch) {
             end = begin;
         }
     }
+    return visited;
+}
 
-    visited_nodes = visited;
+/**
+ * Rekord stosu dla wezla zaladowanego do w (glebokosc depth, oszacowanie lb).
+ */
+void Solver::push_record(std::vector<int> &stack, const Workspace &w, int depth, int lb) const {
+    stack.push_back(depth);
+    stack.push_back(lb);
+    for (int d = 0; d < N; d++) stack.push_back(d < depth ? w.used[d] : 0);
+    for (int m = 0; m < M; m++) stack.push_back(w.ft[depth][m]);
+}
+
+bool Solver::gpu_start() {
+    if (N > 64) {
+        std::cerr << "Wersja GPU obsluguje co najwyzej 64 zadania (maska bitowa)\n";
+        return false;
+    }
+    if (!gpu_init(N, M, K, pair_m1.data(), pair_m2.data(), JO.data(), JA.data(), JB.data(), JL.data())) {
+        std::cerr << "Nie znaleziono karty CUDA\n";
+        return false;
+    }
+    gpu_device = gpu_name();
+    return true;
+}
+
+void Solver::alg_BRANCH_AND_BOUND_GPU(int batch) {
+    prepare();
+    if (!gpu_start()) return;
+    if (batch < 1) batch = 1;
+
+    GpuBatch g;
+    g.init(batch + N, M);          // rodzic dokladany do paczki moze miec do N dzieci
+    Workspace w;
+    w.init(N, M);
+
+    std::vector<int> stack;
+    push_record(stack, w, 0, 0);   // korzen
+    visited_nodes = gpu_dfs(stack, batch, w, g);
+
+    gpu_batches = g.calls;
+    gpu_nodes = g.nodes;
+    g.release();
+    gpu_free();
+}
+
+/**
+ * Hybryda (punkt 7): work stealing z wersji ws, a kazdy watek przeszukuje swoja prace procedura gpu_dfs.
+ */
+void Solver::alg_BRANCH_AND_BOUND_HYBRID(int split_depth, int batch) {
+    prepare();
+    if (!gpu_start()) return;
+    if (batch < 1) batch = 1;
+
+    long long prep_visited = 0;
+    std::vector<std::vector<int>> subproblems;
+    split_tree(split_depth, subproblems, prep_visited);
+    subproblem_count = (long long)subproblems.size();
+
+    visited_nodes = prep_visited + run_ws(subproblems, batch);
     gpu_free();
 }
 
 #else
 
 void Solver::alg_BRANCH_AND_BOUND_GPU(int) {
+    std::cerr << "Program skompilowany bez CUDA - skompiluj nvcc z -DUSE_CUDA i plikiem gpu_lb.cu\n";
+}
+void Solver::alg_BRANCH_AND_BOUND_HYBRID(int, int) {
     std::cerr << "Program skompilowany bez CUDA - skompiluj nvcc z -DUSE_CUDA i plikiem gpu_lb.cu\n";
 }
 
@@ -1368,14 +1683,16 @@ void Solver::alg_BRANCH_AND_BOUND_GPU(int) {
 static void print_usage() {
     std::cout <<
         "Uzycie: bb.exe <plik_instancji> <algorytm> [watki] [opcje]\n"
-        "  algorytm:  qneh | seq | omp | ws | mpi | gpu\n"
+        "  algorytm:  qneh | seq | omp | ws | mpi | gpu | hybrid\n"
         "  watki:     liczba watkow OpenMP (domyslnie: wszystkie rdzenie logiczne)\n"
         "  opcje:     --depth D       glebokosc poczatkowego podzialu dla omp i ws (domyslnie automatycznie)\n"
         "             --lb 1|2|12     tylko LB1, tylko LB2, dwuetapowe LB1->LB2 (domyslnie 12)\n"
-        "             --batch P       gpu: wielkosc paczki dla GPU (domyslnie 4096)\n"
+        "             --batch P       gpu/hybrid: wielkosc paczki dla GPU (domyslnie 4096)\n"
         "             --ub U          startowe UB: szukaj tylko rozwiazan z Cmax <= U (np. znane optimum)\n"
         "             --csv PLIK      dopisz wynik do pliku CSV\n"
-        "             --ub-log PLIK   zapisz kolejne poprawy UB do pliku CSV\n"
+        "             --ub-log PLIK   zapisz UB i globalne LB w czasie do pliku CSV\n"
+        "             --gantt PLIK    zapisz harmonogram najlepszego rozwiazania (wykres Gantta)\n"
+        "             --profile PLIK  zapisz przedzialy pracy watkow / procesow MPI\n"
         "             --verbose       wypisuj poprawy UB na ekran\n"
         "Przyklad:    bb.exe dane\\tai20_10_0 ws 8 --csv wyniki.csv\n"
         "MPI:         mpiexec -n 5 bb.exe dane\\tai20_10_0 mpi 4   (1 koordynator + 4 wykonawcow po 4 watki)\n";
@@ -1404,7 +1721,7 @@ int main(int argc, char **argv) {
     int lb_mode = 12;
     int ub_start = 0;
     int batch = 4096;
-    std::string csv_file, ub_log_file;
+    std::string csv_file, ub_log_file, gantt_file, profile_file;
     bool verbose = false;
 
     for (int i = 3; i < argc; i++) {
@@ -1415,12 +1732,14 @@ int main(int argc, char **argv) {
         else if (a == "--batch" && i + 1 < argc)   batch = std::atoi(argv[++i]);
         else if (a == "--csv" && i + 1 < argc)     csv_file = argv[++i];
         else if (a == "--ub-log" && i + 1 < argc)  ub_log_file = argv[++i];
+        else if (a == "--gantt" && i + 1 < argc)   gantt_file = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) profile_file = argv[++i];
         else if (a == "--verbose")                 verbose = true;
         else if (i == 3 && !a.empty() && a[0] != '-') threads = std::atoi(a.c_str());
         else { std::cerr << "Nieznany argument: " << a << "\n"; print_usage(); return 1; }
     }
 
-    if (alg != "qneh" && alg != "seq" && alg != "omp" && alg != "ws" && alg != "mpi" && alg != "gpu") {
+    if (alg != "qneh" && alg != "seq" && alg != "omp" && alg != "ws" && alg != "mpi" && alg != "gpu" && alg != "hybrid") {
         std::cerr << "Nieznany algorytm: " << alg << "\n";
         print_usage();
         return 1;
@@ -1455,7 +1774,8 @@ int main(int argc, char **argv) {
     if (threads > 0) omp_set_num_threads(threads);
     // wersje sekwencyjne zawsze licza na jednym watku
     int used_threads = (alg == "seq" || alg == "qneh" || alg == "gpu") ? 1 : omp_get_max_threads();
-    if (alg == "gpu") {
+    const bool uses_gpu = (alg == "gpu" || alg == "hybrid");
+    if (uses_gpu) {
 #ifndef USE_CUDA
         std::cerr << "Program skompilowany bez CUDA - skompiluj nvcc z -DUSE_CUDA i plikiem gpu_lb.cu\n";
         return 1;
@@ -1474,9 +1794,10 @@ int main(int argc, char **argv) {
     solver.set_verbose(verbose);
     solver.set_lb_mode(lb_mode);
     solver.set_ub_start(ub_start);
+    solver.set_track_lb(!ub_log_file.empty());
 
 #ifdef USE_CUDA
-    if (alg == "gpu") gpu_warmup();   // start CUDA poza pomiarem czasu
+    if (uses_gpu) gpu_warmup();   // start CUDA poza pomiarem czasu
 #endif
     solver.start_clock();
     auto start = std::chrono::high_resolution_clock::now();
@@ -1487,6 +1808,7 @@ int main(int argc, char **argv) {
     else if (alg == "ws")        solver.alg_BRANCH_AND_BOUND_WS(depth);
     else if (alg == "mpi")       solver.alg_BRANCH_AND_BOUND_MPI(depth);
     else if (alg == "gpu")       solver.alg_BRANCH_AND_BOUND_GPU(batch);
+    else if (alg == "hybrid")    solver.alg_BRANCH_AND_BOUND_HYBRID(depth, batch);
 
     auto end = std::chrono::high_resolution_clock::now();
 
@@ -1507,7 +1829,7 @@ int main(int argc, char **argv) {
     int cmax = solver.get_Cmax();
     int ub_lit = solver.get_UB_lit();
     bool matches_lit = (cmax == ub_lit);
-    bool uses_depth = (alg == "omp" || alg == "ws" || alg == "mpi");
+    bool uses_depth = (alg == "omp" || alg == "ws" || alg == "mpi" || alg == "hybrid");
 
     // --- wynik na ekran ---
     std::cout << "Instancja: " << base_name(file) << " (" << solver.get_N() << "x" << solver.get_M() << ")"
@@ -1515,6 +1837,8 @@ int main(int argc, char **argv) {
     if (alg == "mpi") std::cout << " | Procesy: " << mpi_procs << " (koordynator + " << (mpi_procs - 1) << " wykonawcow)"
                                 << " | Watki na wykonawce: " << used_threads;
     else if (alg == "gpu") std::cout << " | Karta: " << solver.get_gpu_device() << " | Paczka: " << batch;
+    else if (alg == "hybrid") std::cout << " | Watki: " << used_threads << " | Karta: " << solver.get_gpu_device()
+                                        << " | Paczka na watek: " << batch;
     else std::cout << " | Watki: " << used_threads;
     if (uses_depth) std::cout << " | Glebokosc podzialu: " << solver.get_split_depth();
     if (alg != "qneh") std::cout << " | LB: " << (lb_mode == 12 ? "LB1->LB2" : (lb_mode == 1 ? "LB1" : "LB2"));
@@ -1528,8 +1852,8 @@ int main(int argc, char **argv) {
     if (alg != "qneh") {
         std::cout << "Odwiedzone wezly: " << solver.get_visited();
         if (uses_depth) std::cout << " | Podproblemy: " << solver.get_subproblems();
-        if (alg == "ws" || alg == "mpi") std::cout << " | Kradzieze: " << solver.get_steals();
-        if (alg == "gpu") std::cout << " | Wywolania GPU: " << solver.get_gpu_batches()
+        if (alg == "ws" || alg == "mpi" || alg == "hybrid") std::cout << " | Kradzieze: " << solver.get_steals();
+        if (uses_gpu) std::cout << " | Wywolania GPU: " << solver.get_gpu_batches()
                                     << " | Wezly z LB2 na GPU: " << solver.get_gpu_nodes();
         std::cout << "\n";
         std::cout << "Poprawy UB: " << (log.size() - 1) << " | Ostatnia poprawa po: " << t_best << " ms\n";
@@ -1550,7 +1874,7 @@ int main(int argc, char **argv) {
             }
             csv << base_name(file) << "," << solver.get_N() << "," << solver.get_M() << ","
                 << alg << "," << mpi_procs << "," << used_threads << "," << (uses_depth ? solver.get_split_depth() : 0) << ","
-                << (alg == "gpu" ? batch : 0) << ","
+                << (uses_gpu ? batch : 0) << ","
                 << lb_mode << "," << ub_start << ","
                 << ms << "," << t_best << "," << solver.get_visited() << ","
                 << solver.get_subproblems() << "," << solver.get_steals() << ","
@@ -1559,15 +1883,32 @@ int main(int argc, char **argv) {
         }
     }
 
-    // --- log zbieznosci UB ---
+    // --- zbieznosc UB i LB w czasie ---
     if (!ub_log_file.empty()) {
         std::ofstream ubf(ub_log_file);
         if (!ubf) {
             std::cerr << "Nie mozna otworzyc pliku: " << ub_log_file << "\n";
         } else {
-            ubf << "czas_ms,ub,watek\n";
-            for (const auto &r : log) ubf << r.time_ms << "," << r.value << "," << r.thread << "\n";
-            ubf << ms << "," << cmax << ",-1\n";   // punkt koncowy: koniec dowodu optymalnosci
+            ubf << "czas_ms,rodzaj,wartosc,watek\n";
+            for (const auto &r : log) ubf << r.time_ms << ",UB," << r.value << "," << r.thread << "\n";
+            for (const auto &r : solver.get_lb_log()) ubf << r.time_ms << ",LB," << r.value << "," << r.thread << "\n";
+            ubf << ms << ",UB," << cmax << ",-1\n";   // koniec: optymalnosc udowodniona, LB = UB
+            ubf << ms << ",LB," << cmax << ",-1\n";
+        }
+    }
+
+    // --- harmonogram do wykresu Gantta ---
+    if (!gantt_file.empty() && !solver.write_gantt(gantt_file))
+        std::cerr << "Nie mozna zapisac pliku: " << gantt_file << "\n";
+
+    // --- profil obciazenia watkow / procesow MPI ---
+    if (!profile_file.empty()) {
+        std::ofstream pf(profile_file);
+        if (!pf) {
+            std::cerr << "Nie mozna otworzyc pliku: " << profile_file << "\n";
+        } else {
+            pf << "wykonawca,start_ms,koniec_ms\n";
+            for (const auto &r : solver.get_profile()) pf << r.worker << "," << r.start_ms << "," << r.end_ms << "\n";
         }
     }
 
